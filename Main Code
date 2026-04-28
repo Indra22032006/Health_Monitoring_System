@@ -1,0 +1,125 @@
+from machine import Pin, I2C
+import time
+from ssd1306 import SSD1306_I2C
+
+# -------- I2C --------
+i2c = I2C(1, scl=Pin(3), sda=Pin(2), freq=1000000)
+
+# -------- OLED --------
+oled = SSD1306_I2C(128, 64, i2c)
+
+# -------- SENSOR ADDRESS --------
+addr = 0x57
+
+# -------- INIT SENSOR --------
+i2c.writeto_mem(addr, 0x09, b'\x40')  # reset
+time.sleep(1)
+
+i2c.writeto_mem(addr, 0x09, b'\x03')  # SpO2 mode
+i2c.writeto_mem(addr, 0x0A, b'\x27')  # sample rate + pulse width
+i2c.writeto_mem(addr, 0x0C, b'\x24')  # LED current
+
+print("Sensor ready")
+
+BUFFER_SIZE = 50
+
+# -------- HEART RATE (WITH LIMITS) --------
+def get_heart_rate(ir_vals):
+    avg = sum(ir_vals) / len(ir_vals)
+    peaks = 0
+
+    for i in range(1, len(ir_vals)-1):
+        if ir_vals[i] > avg and ir_vals[i] > ir_vals[i-1] and ir_vals[i] > ir_vals[i+1]:
+            peaks += 1
+
+    hr = int(peaks * 30)
+
+    # 🔥 realistic human limits
+    if hr < 50 or hr > 140:
+        return 0  # invalid
+
+    return hr
+
+# -------- SPO2 (FIXED + CLAMPED) --------
+def get_spo2(red_vals, ir_vals):
+    red_ac = max(red_vals) - min(red_vals)
+    ir_ac  = max(ir_vals) - min(ir_vals)
+
+    red_dc = sum(red_vals) / len(red_vals)
+    ir_dc  = sum(ir_vals) / len(ir_vals)
+
+    if ir_dc == 0 or red_dc == 0:
+        return 0
+
+    ratio = (red_ac / red_dc) / (ir_ac / ir_dc)
+    spo2 = 110 - 25 * ratio
+
+    # clamp range
+    if spo2 > 100:
+        spo2 = 100
+    if spo2 < 0:
+        spo2 = 0
+
+    # ignore unrealistic low values
+    if spo2 < 70:
+        spo2 = 0
+
+    return int(spo2)
+
+# -------- MAIN LOOP --------
+while True:
+
+    ir_buffer = []
+    red_buffer = []
+
+    # -------- COLLECT DATA --------
+    for _ in range(BUFFER_SIZE):
+        try:
+            data = i2c.readfrom_mem(addr, 0x07, 6)
+
+            ir = (data[0] << 16) | (data[1] << 8) | data[2]
+            red = (data[3] << 16) | (data[4] << 8) | data[5]
+
+            ir_buffer.append(ir)
+            red_buffer.append(red)
+
+        except:
+            continue
+
+        time.sleep(0.02)
+
+    if len(ir_buffer) < 10:
+        continue
+
+    # -------- CALCULATE --------
+    heartRate = get_heart_rate(ir_buffer)
+    spo2 = get_spo2(red_buffer, ir_buffer)
+
+    # -------- STATUS --------
+    if spo2 != 0 and spo2 < 95:
+        status = "HYPOXIA!"
+    elif heartRate != 0 and heartRate < 60:
+        status = "LOW HR"
+    elif heartRate != 0 and heartRate > 100:
+        status = "HIGH HR"
+    else:
+        status = "NORMAL"
+
+    # -------- DISPLAY --------
+    oled.fill(0)
+
+    oled.text("Heart Rate:", 0, 0)
+    oled.text(str(heartRate) if heartRate != 0 else "--", 0, 12)
+    oled.text("BPM", 64, 12)
+
+    oled.text("SpO2:", 0, 32)
+    oled.text(str(spo2) if spo2 != 0 else "--", 0, 44)
+    oled.text("%", 64, 44)
+
+    oled.text(status, 0, 56)
+
+    oled.show()
+
+    print("HR:", heartRate, "SpO2:", spo2)
+
+    time.sleep(0.2)
